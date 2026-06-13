@@ -7,5 +7,9 @@ import java.util.List;
 import java.util.Optional;
 
 public interface DispatchStrategy {
-    Optional<Elevator> select(List<Elevator> elevators, FloorRequest request);
+    default Optional<Elevator> select(List<Elevator> elevators, FloorRequest request) {
+        return select(elevators, request, 0);
+    }
+
+    Optional<Elevator> select(List<Elevator> elevators, FloorRequest request, long currentTick);
 }

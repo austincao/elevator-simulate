@@ -4,28 +4,35 @@ import com.elevator.model.Elevator;
 import com.elevator.model.FloorRequest;
 import com.elevator.model.RequestType;
 import com.elevator.scheduler.CostBasedDispatcher;
+import com.elevator.scheduler.DispatchObjective;
 import com.elevator.scheduler.DispatchStrategy;
+import com.elevator.scheduler.GlobalCoordinator;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
 /**
- * 楼宇电梯群控：接收厅外/轿内呼叫，调度 4 梯，并驱动仿真步进。
+ * 楼宇电梯群控：接收厅外/轿内呼叫，多目标调度，全局重优化与呼叫迁移。
  */
 public class ElevatorController {
     private final Building building;
-    private final DispatchStrategy dispatcher;
+    private final GlobalCoordinator coordinator;
     private final List<FloorRequest> pendingHallRequests = new ArrayList<>();
     private long tick;
+    private int lastMigrationCount;
 
     public ElevatorController(Building building) {
-        this(building, new CostBasedDispatcher());
+        this(building, DispatchObjective.PASSENGER_FIRST);
+    }
+
+    public ElevatorController(Building building, DispatchObjective objective) {
+        this(building, new CostBasedDispatcher(objective));
     }
 
     public ElevatorController(Building building, DispatchStrategy dispatcher) {
         this.building = building;
-        this.dispatcher = dispatcher;
+        this.coordinator = new GlobalCoordinator(dispatcher);
     }
 
     public Building building() {
@@ -34,6 +41,14 @@ public class ElevatorController {
 
     public long tick() {
         return tick;
+    }
+
+    public int lastMigrationCount() {
+        return lastMigrationCount;
+    }
+
+    public GlobalCoordinator coordinator() {
+        return coordinator;
     }
 
     /** 厅外上行呼叫 */
@@ -49,22 +64,21 @@ public class ElevatorController {
     /** 轿厢内按键（已知电梯 id） */
     public void carCall(int elevatorId, int floor) {
         Elevator elevator = findElevator(elevatorId);
-        elevator.addStop(new FloorRequest(floor, RequestType.CAR_CALL, tick));
+        coordinator.assign(new FloorRequest(floor, RequestType.CAR_CALL, tick), elevator);
     }
 
     private Optional<Integer> dispatch(FloorRequest request) {
         validateFloor(request.floor());
-        Optional<Elevator> selected = dispatcher.select(building.elevators(), request);
-        if (selected.isEmpty()) {
+        Optional<Integer> elevatorId = coordinator.dispatchHall(request, building.elevators(), tick);
+        if (elevatorId.isEmpty()) {
             pendingHallRequests.add(request);
-            return Optional.empty();
         }
-        selected.get().addStop(request);
-        return Optional.of(selected.get().id());
+        return elevatorId;
     }
 
-    /** 推进系统一个时间步：先尝试分配积压厅外呼叫，再让所有电梯 tick */
+    /** 推进系统一个时间步：重优化 → 分配积压 → 电梯运行 */
     public void step() {
+        lastMigrationCount = coordinator.reoptimize(building.elevators(), tick);
         retryPending();
         for (Elevator elevator : building.elevators()) {
             elevator.tick();
@@ -87,10 +101,8 @@ public class ElevatorController {
     private void retryPending() {
         List<FloorRequest> stillPending = new ArrayList<>();
         for (FloorRequest request : pendingHallRequests) {
-            Optional<Elevator> selected = dispatcher.select(building.elevators(), request);
-            if (selected.isPresent()) {
-                selected.get().addStop(request);
-            } else {
+            Optional<Integer> elevatorId = coordinator.dispatchHall(request, building.elevators(), tick);
+            if (elevatorId.isEmpty()) {
                 stillPending.add(request);
             }
         }
@@ -119,6 +131,9 @@ public class ElevatorController {
         }
         if (!pendingHallRequests.isEmpty()) {
             lines.add("pendingHall=" + pendingHallRequests);
+        }
+        if (lastMigrationCount > 0) {
+            lines.add("lastMigrations=" + lastMigrationCount);
         }
         return lines;
     }

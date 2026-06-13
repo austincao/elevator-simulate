@@ -1,22 +1,25 @@
 package com.elevator;
 
+import com.elevator.scheduler.DispatchObjective;
 import com.elevator.system.Building;
 import com.elevator.system.ElevatorController;
 
 import java.util.Optional;
 
 /**
- * 演示：20 层写字楼，4 台电梯，基于 ETA 代价的群控调度。
+ * 演示：20 层写字楼，4 台电梯，多目标群控 + 全局重优化。
  */
 public class ElevatorApplication {
 
     public static void main(String[] args) {
+        DispatchObjective objective = parseObjective(args);
         Building building = new Building("Tower-A", 1, 20, 4, 2);
-        ElevatorController controller = new ElevatorController(building);
+        ElevatorController controller = new ElevatorController(building, objective);
 
         System.out.println("=== Elevator 群控系统 ===");
         System.out.println(building.name() + " | 楼层 " + building.minFloor() + "-" + building.maxFloor()
-                + " | 电梯数 " + building.elevators().size());
+                + " | 电梯数 " + building.elevators().size()
+                + " | 优化目标 " + objective);
         printState(controller, "初始");
 
         assign(controller, "3F 上行", controller.hallUp(3));
@@ -33,10 +36,21 @@ public class ElevatorApplication {
         runAndPrint(controller, 50, "轿厢内追加");
 
         System.out.println("\n调度策略说明：");
-        System.out.println("- CostBasedDispatcher：为每个呼叫估算各梯 ETA，选代价最小者");
-        System.out.println("- 同向顺路优先：电梯继续当前方向，顺路停靠（SCAN）");
-        System.out.println("- 4 梯初始分散在不同楼层，减少全部空驶到同一层");
-        System.out.println("- 代价相同则按电梯编号确定性选择");
+        System.out.println("- 多目标代价：接客 ETA / 已等待 / 停靠能耗 / 折返 / 负载均衡");
+        System.out.println("- 运行模式：PASSENGER_FIRST | ENERGY_SAVING | BALANCED（可通过启动参数切换）");
+        System.out.println("- 每 tick 全局重优化：厅外未接客呼叫可在代价明显更优时迁移");
+        System.out.println("- 承诺接客锁定：距目标 1 层内同向驶来时不再改派");
+    }
+
+    private static DispatchObjective parseObjective(String[] args) {
+        if (args.length == 0) {
+            return DispatchObjective.PASSENGER_FIRST;
+        }
+        try {
+            return DispatchObjective.valueOf(args[0].toUpperCase());
+        } catch (IllegalArgumentException e) {
+            return DispatchObjective.PASSENGER_FIRST;
+        }
     }
 
     private static void assign(ElevatorController controller, String label, Optional<Integer> elevatorId) {

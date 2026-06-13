@@ -1,5 +1,7 @@
 package com.elevator.model;
 
+import com.elevator.scheduler.ServiceCost;
+
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -65,12 +67,74 @@ public class Elevator {
 
     public void addStop(FloorRequest request) {
         int floor = clamp(request.floor());
+        if (assignedRequests.stream().anyMatch(r -> r.id() == request.id())) {
+            return;
+        }
         assignedRequests.add(request);
         switch (request.type()) {
             case HALL_UP, CAR_CALL -> upStops.add(floor);
             case HALL_DOWN -> downStops.add(floor);
         }
         refreshDirection();
+    }
+
+    public boolean hasStopFor(FloorRequest request) {
+        int floor = clamp(request.floor());
+        boolean inQueue = switch (request.type()) {
+            case HALL_UP, CAR_CALL -> upStops.contains(floor);
+            case HALL_DOWN -> downStops.contains(floor);
+        };
+        return inQueue && assignedRequests.stream().anyMatch(r -> r.id() == request.id());
+    }
+
+    public boolean removeStop(FloorRequest request) {
+        boolean removed = assignedRequests.removeIf(r -> r.id() == request.id());
+        if (!removed) {
+            return false;
+        }
+        int floor = clamp(request.floor());
+        switch (request.type()) {
+            case HALL_UP, CAR_CALL -> {
+                boolean stillNeeded = assignedRequests.stream()
+                        .anyMatch(r -> r.floor() == floor
+                                && (r.type() == RequestType.HALL_UP || r.type() == RequestType.CAR_CALL));
+                if (!stillNeeded) {
+                    upStops.remove(floor);
+                }
+            }
+            case HALL_DOWN -> {
+                boolean stillNeeded = assignedRequests.stream()
+                        .anyMatch(r -> r.floor() == floor && r.type() == RequestType.HALL_DOWN);
+                if (!stillNeeded) {
+                    downStops.remove(floor);
+                }
+            }
+        }
+        refreshDirection();
+        return true;
+    }
+
+    /**
+     * 电梯是否已「承诺接客」：距目标 1 层内同向驶来，或正在/即将在该层开门。
+     * 处于此状态的厅外呼叫不允许迁移。
+     */
+    public boolean isCommittedToServe(FloorRequest request) {
+        if (!hasStopFor(request)) {
+            return false;
+        }
+        int target = clamp(request.floor());
+        if (currentFloor == target) {
+            return state == ElevatorState.DOOR_OPEN || shouldStopHere();
+        }
+        if (state != ElevatorState.MOVING || Math.abs(currentFloor - target) > 1) {
+            return false;
+        }
+        return switch (request.type()) {
+            case HALL_UP -> direction == Direction.UP;
+            case HALL_DOWN -> direction == Direction.DOWN;
+            case CAR_CALL -> (currentFloor < target && direction == Direction.UP)
+                    || (currentFloor > target && direction == Direction.DOWN);
+        };
     }
 
     /** 推进一个仿真 tick：移动或开关门 */
@@ -171,6 +235,7 @@ public class Elevator {
             return;
         }
 
+        // IDLE：选择最近方向的队列（含目标在反方向的情况）
         Integer nextUp = resolveNextUpStop(currentFloor);
         Integer nextDown = resolveNextDownStop(currentFloor);
         direction = chooseCloserDirection(currentFloor, nextUp, nextDown);
@@ -211,15 +276,31 @@ public class Elevator {
     }
 
     /**
-     * 估算到达目标楼层并完成停靠的代价（tick 数），供调度器选梯。
+     * 多目标代价估算：模拟 SCAN 运行至接客，计入移动、开门、折返与队列负载。
      */
-    public int estimateCostToServe(FloorRequest request) {
-        int target = clamp(request.floor());
-        SimulationSnapshot snap = simulateToInclude(target, request.hallDirection());
-        return snap.ticks + snap.pendingStops * 2;
+    public ServiceCost estimateServiceCost(FloorRequest request) {
+        SimulationSnapshot snap = simulateToServe(request);
+        return new ServiceCost(
+                snap.pickupTicks,
+                snap.stopsUntilPickup,
+                snap.directionReversals,
+                snap.queueLoad
+        );
     }
 
-    private SimulationSnapshot simulateToInclude(int target, Direction hallDirection) {
+    /**
+     * @deprecated 使用 {@link #estimateServiceCost(FloorRequest)}；保留供旧测试兼容。
+     */
+    @Deprecated
+    public int estimateCostToServe(FloorRequest request) {
+        ServiceCost cost = estimateServiceCost(request);
+        return cost.pickupTicks() + cost.queueLoad() * 2;
+    }
+
+    private SimulationSnapshot simulateToServe(FloorRequest request) {
+        int target = clamp(request.floor());
+        Direction hallDirection = request.hallDirection();
+
         int floor = currentFloor;
         Direction dir = direction;
         TreeSet<Integer> simUp = new TreeSet<>(upStops);
@@ -231,24 +312,52 @@ public class Elevator {
             case HALL_DOWN -> simDown.add(target);
         }
 
-        int ticks = 0;
-        int safety = (maxFloor - minFloor + 1) * 8;
-        while (ticks < safety) {
+        int queueLoad = simUp.size() + simDown.size();
+        int pickupTicks = 0;
+        int stopsUntilPickup = 0;
+        int reversals = 0;
+        int safety = (maxFloor - minFloor + 1) * 12;
+
+        for (int step = 0; step < safety; step++) {
             if (atStop(floor, dir, simUp, simDown, target, hallDirection)) {
-                return new SimulationSnapshot(ticks, simUp.size() + simDown.size());
+                stopsUntilPickup++;
+                pickupTicks += doorOpenTicks;
+                return new SimulationSnapshot(pickupTicks, stopsUntilPickup, reversals, queueLoad);
             }
+
+            if (shouldSimStopHere(floor, simUp, simDown, target, hallDirection)) {
+                stopsUntilPickup++;
+                pickupTicks += doorOpenTicks;
+                simUp.remove(floor);
+                simDown.remove(floor);
+                dir = pickDirection(floor, dir, simUp, simDown);
+                continue;
+            }
+
+            Direction prevDir = dir;
             dir = pickDirection(floor, dir, simUp, simDown);
+            if (prevDir != Direction.IDLE && dir != Direction.IDLE && prevDir != dir) {
+                reversals++;
+            }
             if (dir == Direction.IDLE) {
-                return new SimulationSnapshot(ticks + 999, simUp.size() + simDown.size());
+                return new SimulationSnapshot(pickupTicks + 999, stopsUntilPickup, reversals, queueLoad);
             }
             if (dir == Direction.UP) {
                 floor++;
             } else {
                 floor--;
             }
-            ticks++;
+            pickupTicks++;
         }
-        return new SimulationSnapshot(ticks + 999, simUp.size() + simDown.size());
+        return new SimulationSnapshot(pickupTicks + 999, stopsUntilPickup, reversals, queueLoad);
+    }
+
+    private static boolean shouldSimStopHere(int floor, TreeSet<Integer> simUp, TreeSet<Integer> simDown,
+                                             int target, Direction hallDirection) {
+        if (floor == target) {
+            return false;
+        }
+        return simUp.contains(floor) || simDown.contains(floor);
     }
 
     private static RequestType requestTypeForSimulation(Direction hallDirection) {
@@ -261,10 +370,10 @@ public class Elevator {
             return false;
         }
         if (hallDirection == Direction.UP) {
-            return dir == Direction.UP || dir == Direction.IDLE;
+            return simUp.contains(target);
         }
         if (hallDirection == Direction.DOWN) {
-            return dir == Direction.DOWN || dir == Direction.IDLE;
+            return simDown.contains(target);
         }
         return simUp.contains(floor) || simDown.contains(floor);
     }
@@ -323,5 +432,10 @@ public class Elevator {
                 + ", up=" + upStops + ", down=" + downStops + "}";
     }
 
-    private record SimulationSnapshot(int ticks, int pendingStops) {}
+    private record SimulationSnapshot(
+            int pickupTicks,
+            int stopsUntilPickup,
+            int directionReversals,
+            int queueLoad
+    ) {}
 }

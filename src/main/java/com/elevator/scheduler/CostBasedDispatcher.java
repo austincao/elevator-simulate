@@ -8,22 +8,41 @@ import java.util.List;
 import java.util.Optional;
 
 /**
- * 基于 ETA 代价的多梯调度器。
+ * 基于多目标加权代价的群控调度器。
  *
- * 调度原则（4 梯场景）：
- * 1. 为每个呼叫估算「哪台电梯最先到达且方向匹配」的代价
- * 2. 优先选代价最小的电梯
- * 3. 代价相同时选 id 较小的电梯（确定性）
- * 4. 维护中的电梯不参与分配
+ * 代价 = 接客 ETA + 已等待时间 + 停靠能耗 + 折返能耗 + 负载均衡。
  */
 public class CostBasedDispatcher implements DispatchStrategy {
 
+    private final DispatchWeights weights;
+
+    public CostBasedDispatcher() {
+        this(DispatchWeights.passengerFirst());
+    }
+
+    public CostBasedDispatcher(DispatchObjective objective) {
+        this(DispatchWeights.forObjective(objective));
+    }
+
+    public CostBasedDispatcher(DispatchWeights weights) {
+        this.weights = weights;
+    }
+
+    public DispatchWeights weights() {
+        return weights;
+    }
+
     @Override
-    public Optional<Elevator> select(List<Elevator> elevators, FloorRequest request) {
+    public Optional<Elevator> select(List<Elevator> elevators, FloorRequest request, long currentTick) {
         return elevators.stream()
                 .filter(Elevator::isAvailable)
                 .min(Comparator
-                        .comparingInt((Elevator e) -> e.estimateCostToServe(request))
+                        .comparingInt((Elevator e) -> costOf(e, request, currentTick))
                         .thenComparingInt(Elevator::id));
+    }
+
+    public int costOf(Elevator elevator, FloorRequest request, long currentTick) {
+        long waiting = Math.max(0, currentTick - request.createdAtTick());
+        return elevator.estimateServiceCost(request).weightedTotal(weights, waiting);
     }
 }

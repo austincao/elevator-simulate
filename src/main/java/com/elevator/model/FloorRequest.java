@@ -1,19 +1,32 @@
 package com.elevator.model;
 
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
 
 public final class FloorRequest {
+    private static final AtomicLong ID_SEQ = new AtomicLong();
+
+    private final long id;
     private final int floor;
     private final RequestType type;
     private final long createdAtTick;
 
     public FloorRequest(int floor, RequestType type, long createdAtTick) {
+        this(ID_SEQ.incrementAndGet(), floor, type, createdAtTick);
+    }
+
+    FloorRequest(long id, int floor, RequestType type, long createdAtTick) {
         if (floor < 1) {
             throw new IllegalArgumentException("floor must be >= 1");
         }
+        this.id = id;
         this.floor = floor;
         this.type = Objects.requireNonNull(type);
         this.createdAtTick = createdAtTick;
+    }
+
+    public long id() {
+        return id;
     }
 
     public int floor() {
@@ -26,6 +39,10 @@ public final class FloorRequest {
 
     public long createdAtTick() {
         return createdAtTick;
+    }
+
+    public boolean isHallCall() {
+        return type == RequestType.HALL_UP || type == RequestType.HALL_DOWN;
     }
 
     public Direction hallDirection() {
@@ -44,16 +61,16 @@ public final class FloorRequest {
         if (!(o instanceof FloorRequest that)) {
             return false;
         }
-        return floor == that.floor && type == that.type;
+        return id == that.id;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(floor, type);
+        return Long.hashCode(id);
     }
 
     @Override
     public String toString() {
-        return type + "@" + floor;
+        return type + "@" + floor + "#" + id;
     }
 }
